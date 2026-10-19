@@ -104,3 +104,5 @@ LAST-CHECK.txt                    отметка активности (соде�
 ```
 
 Затем положить секрет с тем же именем в настройках репозитория.
+
+> **18.10.2026, инцидент FirstVDS:** ntfy-топик BillRazbil ротирован на сервере; секреты `NTFY_BILLRAZBIL`, `NTFY_MAJOR_RADAR`, `NTFY_RUNEVOLUTION` обновлены 19.10.2026, прогон workflow — success.
