@@ -1,0 +1,115 @@
+name: Проверка одного адреса
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        type: string
+        required: true
+      url:
+        type: string
+        required: true
+      readiness:
+        type: boolean
+        default: false
+      test_alert:
+        type: boolean
+        default: false
+    secrets:
+      NTFY_URL:
+        required: true
+
+permissions: {}
+
+env:
+  PROJECT: ${{ inputs.project }}
+  URL: ${{ inputs.url }}
+  READINESS: ${{ inputs.readiness }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      failure: ${{ steps.request.outputs.failure }}
+    steps:
+      - name: Тест канала алертов
+        if: inputs.test_alert
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+        run: |
+          if [[ -z "$NTFY_URL" ]]; then
+            echo "::error::$PROJECT — не задан секрет ntfy"
+            exit 1
+          fi
+          # Ответ ntfy может содержать имя закрытого топика.
+          curl -sS --fail -o /dev/null --max-time 20 \
+            -d "🧪 ТЕСТ: внешний пробник (GitHub Actions) может слать алерты для «$PROJECT». Это не инцидент." \
+            "$NTFY_URL"
+          echo "тестовый алерт отправлен"
+
+      - &request
+        name: Проверить адрес
+        id: request
+        shell: bash
+        run: |
+          # При bash -e ошибку ловим на самом присваивании. Даже при HTTP 200
+          # тайм-аут во время чтения тела означает провал попытки.
+          rc=0
+          metrics=$(curl -sS -o /dev/null --max-time 20 \
+            -w '%{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} first=%{time_starttransfer} total=%{time_total}' \
+            "$URL") || rc=$?
+          code=${metrics%% *}
+          echo "$PROJECT $URL — curl=$rc HTTP $metrics"
+          if (( rc != 0 )); then
+            failure="curl $rc"
+            if (( rc == 28 )); then failure="тайм-аут (curl 28)"; fi
+          elif [[ $code == 200 || ( $READINESS != true && $code == [23]?? ) ]]; then
+            exit 0
+          else
+            failure="HTTP ${code:-000}"
+          fi
+          echo "failure=$failure" >> "$GITHUB_OUTPUT"
+
+      - name: Пауза перед повтором на другой машине
+        if: steps.request.outputs.failure != ''
+        run: sleep 30
+
+  retry:
+    needs: check
+    if: needs.check.outputs.failure != ''
+    # Если у первой машины нет маршрута до сервера, повтор с неё малоинформативен.
+    # Другая архитектура гарантирует смену машины, но не региона или провайдера.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - *request
+
+      - name: Отметить успешный повтор
+        if: steps.request.outputs.failure == ''
+        env:
+          FIRST: ${{ needs.check.outputs.failure }}
+        run: |
+          echo "::warning::$PROJECT — первая попытка завершилась ошибкой «$FIRST». С другой машины адрес доступен."
+
+      - name: Оповестить после двух неудач
+        if: steps.request.outputs.failure != ''
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          FIRST: ${{ needs.check.outputs.failure }}
+          SECOND: ${{ steps.request.outputs.failure }}
+        run: |
+          if [[ -z "$NTFY_URL" ]]; then
+            echo "::error::$PROJECT — не задан секрет ntfy"
+            exit 1
+          fi
+          if [[ $READINESS == true ]]; then
+            msg="⚠️ $PROJECT — не прошла проверка готовности БД (readyz)."
+          else
+            msg="🚨 $PROJECT — не прошла проверка доступности сервиса."
+          fi
+          msg="$msg GitHub Actions, две разные машины. Первая попытка — $FIRST, вторая — $SECOND."
+          curl -sS --fail -o /dev/null --max-time 20 -d "$msg" "$NTFY_URL"
+          echo "алерт отправлен"
+
+      - name: Пометить прогон упавшим
+        if: steps.request.outputs.failure != ''
+        run: exit 1

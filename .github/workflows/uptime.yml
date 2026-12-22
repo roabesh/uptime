@@ -38,107 +38,45 @@ permissions:
   contents: read
 
 jobs:
-  probe:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false          # падение одного проекта не отменяет проверку остальных
-      matrix:
-        include:
-          - name: Major Radar
-            url: https://major.yx8.ru/healthz
-            ready: https://major.yx8.ru/readyz
-            secret: NTFY_MAJOR_RADAR
-          - name: RunEvolution
-            url: https://run.yx8.ru/health
-            ready: ""
-            secret: NTFY_RUNEVOLUTION
-          - name: BillRazbil
-            url: https://billrazbil.ru/
-            ready: ""
-            secret: NTFY_BILLRAZBIL
-    env:
-      NTFY_URL: ${{ secrets[matrix.secret] }}
-    steps:
-      - name: Тест канала алертов
-        if: inputs.test_alert
-        run: |
-          # Канал проверяется только во время аварии — то есть когда чинить поздно.
-          # Этот шаг позволяет убедиться заранее, что секрет на месте и ntfy принимает.
-          if [ -z "${NTFY_URL:-}" ]; then
-            echo "::error::${{ matrix.name }}: секрет ${{ matrix.secret }} не задан — алерт отправить будет некуда."
-            exit 1
-          fi
-          # В ответе ntfy может быть имя закрытого топика. Не выводим его в лог.
-          curl -sS --fail -o /dev/null --max-time 20 \
-            -d "🧪 ТЕСТ: внешний пробник (GitHub Actions) может слать алерты для «${{ matrix.name }}». Это не инцидент." \
-            "$NTFY_URL"
-          echo "тестовый алерт доставлен — канал рабочий"
+  run:
+    name: RunEvolution
+    uses: ./.github/workflows/probe.yml
+    with:
+      project: RunEvolution
+      url: https://run.yx8.ru/health
+      test_alert: ${{ inputs.test_alert || false }}
+    secrets:
+      NTFY_URL: ${{ secrets.NTFY_RUNEVOLUTION }}
 
-      - name: Проверить доступность
-        id: check
-        run: |
-          # Две попытки с паузой: одиночный сетевой сбой на раннере — не инцидент.
-          # При bash -e ошибку curl ловим на самом присваивании, иначе повтора не будет.
-          # Заменяем вывод -w даже при тайм-ауте после получения заголовков HTTP 200.
-          for attempt in 1 2; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "${{ matrix.url }}") || code=000
-            case "$code" in
-              2*|3*)
-                echo "${{ matrix.name }}: HTTP $code (попытка $attempt)"
-                echo "down=false" >> "$GITHUB_OUTPUT"
-                exit 0
-                ;;
-            esac
-            echo "попытка $attempt: HTTP $code"
-            [ "$attempt" = 1 ] && sleep 30
-          done
-          echo "down=true" >> "$GITHUB_OUTPUT"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
+  bill:
+    name: BillRazbil
+    uses: ./.github/workflows/probe.yml
+    with:
+      project: BillRazbil
+      url: https://billrazbil.ru/
+      test_alert: ${{ inputs.test_alert || false }}
+    secrets:
+      NTFY_URL: ${{ secrets.NTFY_BILLRAZBIL }}
 
-      - name: Проверить готовность (БД)
-        id: ready
-        if: matrix.ready != '' && steps.check.outputs.down != 'true'
-        run: |
-          # readyz отдаёт 503, когда недоступна БД: приложение отвечает, но данные
-          # не читаются. Две попытки — короткий блип БД не должен поднимать тревогу.
-          # Как и в проверке доступности, обрабатываем ошибку curl до выхода по bash -e.
-          for attempt in 1 2; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "${{ matrix.ready }}") || code=000
-            if [ "$code" = "200" ]; then
-              echo "${{ matrix.name }}: readyz 200 (попытка $attempt)"
-              echo "notready=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "попытка $attempt: readyz HTTP $code"
-            [ "$attempt" = 1 ] && sleep 30
-          done
-          echo "notready=true" >> "$GITHUB_OUTPUT"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
+  major:
+    name: Major Radar
+    uses: ./.github/workflows/probe.yml
+    with:
+      project: Major Radar
+      url: https://major.yx8.ru/healthz
+      test_alert: ${{ inputs.test_alert || false }}
+    secrets:
+      NTFY_URL: ${{ secrets.NTFY_MAJOR_RADAR }}
 
-      - name: Алерт — сервис недоступен
-        if: steps.check.outputs.down == 'true'
-        run: |
-          msg=$(printf '🚨 %s недоступен снаружи: HTTP %s\nПроверял GitHub Actions (вне сервера), 2 попытки. Если локальный watchdog молчит — возможно, лёг весь сервер.' \
-            "${{ matrix.name }}" "${{ steps.check.outputs.code }}")
-          if [ -z "${NTFY_URL:-}" ]; then
-            echo "::error::Сервис недоступен, но секрет ${{ matrix.secret }} не задан — алерт отправить некуда."
-            exit 1
-          fi
-          curl -sS --fail -o /dev/null --max-time 20 -d "$msg" "$NTFY_URL"
-          echo "алерт отправлен"
-
-      - name: Алерт — недоступна БД
-        if: steps.ready.outputs.notready == 'true'
-        run: |
-          msg=$(printf '⚠️ %s: сервис отвечает, но проверка готовности БД (readyz) дважды не прошла. Последний результат — HTTP %s.' \
-            "${{ matrix.name }}" "${{ steps.ready.outputs.code }}")
-          if [ -z "${NTFY_URL:-}" ]; then
-            echo "::error::БД недоступна, но секрет ${{ matrix.secret }} не задан — алерт отправить некуда."
-            exit 1
-          fi
-          curl -sS --fail -o /dev/null --max-time 20 -d "$msg" "$NTFY_URL"
-          echo "алерт отправлен"
-
-      - name: Пометить прогон упавшим
-        if: steps.check.outputs.down == 'true' || steps.ready.outputs.notready == 'true'
-        run: exit 1
+  # Проверяем БД только после успешного healthz, в том числе после повтора.
+  # Канал уже проверяется в major, поэтому второй тестовый алерт не нужен.
+  major_db:
+    name: Major Radar — БД
+    needs: major
+    uses: ./.github/workflows/probe.yml
+    with:
+      project: Major Radar
+      url: https://major.yx8.ru/readyz
+      readiness: true
+    secrets:
+      NTFY_URL: ${{ secrets.NTFY_MAJOR_RADAR }}
